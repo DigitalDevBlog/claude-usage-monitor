@@ -37,6 +37,7 @@ pub enum Msg {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Overview,
+    Costs,
     Limits,
     Config,
 }
@@ -117,7 +118,8 @@ impl App {
 
     pub fn cycle_tab(&mut self) {
         self.tab = match self.tab {
-            Tab::Overview => Tab::Limits,
+            Tab::Overview => Tab::Costs,
+            Tab::Costs => Tab::Limits,
             Tab::Limits => Tab::Config,
             Tab::Config => Tab::Overview,
         };
