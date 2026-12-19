@@ -28,6 +28,7 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     match app.tab {
         Tab::Overview => draw_overview(f, chunks[2], app),
+        Tab::Costs => draw_costs(f, chunks[2], app),
         Tab::Limits => draw_limits(f, chunks[2], app),
         Tab::Config => draw_config(f, chunks[2], app),
     }
@@ -64,11 +65,12 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_tabs(f: &mut Frame, area: Rect, app: &App) {
-    let titles = vec!["Overview", "Limits", "Config"];
+    let titles = vec!["Overview", "Costs", "Limits", "Config"];
     let selected = match app.tab {
         Tab::Overview => 0,
-        Tab::Limits => 1,
-        Tab::Config => 2,
+        Tab::Costs => 1,
+        Tab::Limits => 2,
+        Tab::Config => 3,
     };
     let tabs = Tabs::new(titles)
         .block(Block::default().borders(Borders::ALL))
@@ -179,6 +181,111 @@ fn table<'a>(title: &'a str, rows: &'a [(String, Aggregate)], limit: usize) -> T
     )
     .header(header)
     .block(Block::default().borders(Borders::ALL).title(title))
+}
+
+// ── Costs tab: per model per day / week / month ───────────────────────────
+
+fn cost_of(rows: &[(String, Aggregate)], model: &str) -> f64 {
+    rows.iter().find(|(m, _)| m == model).map_or(0.0, |(_, a)| a.cost)
+}
+
+fn money(v: f64) -> String {
+    if v == 0.0 { "–".to_string() } else { format!("{v:.2}") }
+}
+
+fn draw_costs(f: &mut Frame, area: Rect, app: &App) {
+    let Some(snap) = &app.snapshot else {
+        f.render_widget(
+            Paragraph::new("Loading…").block(Block::default().borders(Borders::ALL)),
+            area,
+        );
+        return;
+    };
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(snap.by_model.len().min(8) as u16 + 4), Constraint::Min(6)])
+        .split(area);
+
+    // Period matrix: one row per model, columns Today / 7d / Month / All time.
+    let header = Row::new(vec!["model", "today $", "7 days $", "month $", "all time $"])
+        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+    let mut body: Vec<Row> = snap
+        .by_model
+        .iter()
+        .take(8)
+        .map(|(m, all)| {
+            Row::new(vec![
+                Cell::from(truncate(m, 28)),
+                Cell::from(money(cost_of(&snap.models_today, m))),
+                Cell::from(money(cost_of(&snap.models_week, m))),
+                Cell::from(money(cost_of(&snap.models_month, m))),
+                Cell::from(money(all.cost)),
+            ])
+        })
+        .collect();
+    body.push(
+        Row::new(vec![
+            Cell::from("total"),
+            Cell::from(money(snap.today.cost)),
+            Cell::from(money(snap.window_week.cost)),
+            Cell::from(money(snap.month_to_date.cost)),
+            Cell::from(money(snap.total.cost)),
+        ])
+        .style(Style::default().add_modifier(Modifier::BOLD)),
+    );
+    let mut title = "Cost per model (API-equivalent, UTC days, 7 days = rolling)".to_string();
+    if !snap.unpriced_models.is_empty() {
+        title.push_str(&format!(" — no price for: {}", snap.unpriced_models.join(", ")));
+    }
+    let widths = [
+        Constraint::Min(24),
+        Constraint::Length(12),
+        Constraint::Length(12),
+        Constraint::Length(12),
+        Constraint::Length(12),
+    ];
+    f.render_widget(
+        Table::new(body, widths)
+            .header(header)
+            .block(Block::default().borders(Borders::ALL).title(title)),
+        rows[0],
+    );
+
+    // Daily matrix: one row per day, one column per top model, plus total.
+    let top: Vec<&String> = snap.by_model.iter().take(4).map(|(m, _)| m).collect();
+    let mut head = vec![Cell::from("day")];
+    head.extend(top.iter().map(|m| Cell::from(truncate(m.trim_start_matches("claude-"), 16))));
+    head.push(Cell::from("other"));
+    head.push(Cell::from("total"));
+    let daily_rows: Vec<Row> = snap
+        .daily_by_model
+        .iter()
+        .map(|(day, models)| {
+            let total: f64 = models.iter().map(|(_, a)| a.cost).sum();
+            let mut shown = 0.0;
+            let mut cells = vec![Cell::from(day.format("%a %m-%d").to_string())];
+            for m in &top {
+                let c = cost_of(models, m);
+                shown += c;
+                cells.push(Cell::from(money(c)));
+            }
+            cells.push(Cell::from(money((total - shown).max(0.0))));
+            cells.push(Cell::from(money(total)).style(Style::default().add_modifier(Modifier::BOLD)));
+            Row::new(cells)
+        })
+        .collect();
+    let mut dw = vec![Constraint::Length(11)];
+    dw.extend(top.iter().map(|_| Constraint::Length(17)));
+    dw.push(Constraint::Length(9));
+    dw.push(Constraint::Length(9));
+    f.render_widget(
+        Table::new(daily_rows, dw).header(
+            Row::new(head).style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        )
+        .block(Block::default().borders(Borders::ALL).title("Daily cost per model, last 14 days ($)")),
+        rows[1],
+    );
 }
 
 // ── Limits tab (mirrors `/usage`) ─────────────────────────────────────────
