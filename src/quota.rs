@@ -159,6 +159,33 @@ mod tests {
     }
 
     #[test]
+    fn builds_rows_from_scoped_limits() {
+        // Trimmed real response from GET /api/oauth/usage.
+        let json = r#"{
+            "five_hour": null,
+            "seven_day": {"utilization": 6.0, "resets_at": "2026-12-24T05:00:00+00:00"},
+            "seven_day_sonnet": null,
+            "seven_day_opus": null,
+            "limits": [
+                {"kind": "weekly_all", "percent": 6, "scope": null},
+                {"kind": "weekly_scoped", "percent": 4,
+                 "resets_at": "2026-12-24T05:00:00+00:00",
+                 "scope": {"model": {"display_name": "Fable", "id": null}, "surface": null}}
+            ],
+            "weekly_scoped_shares": [
+                {"limit_index": 1, "allowance_percent_of_weekly": 50, "used_percent_of_weekly": 2}
+            ]
+        }"#;
+        let q: QuotaResponse = serde_json::from_str(json).unwrap();
+        let rows = q.rows();
+        let labels: Vec<&str> = rows.iter().map(|r| r.label.as_str()).collect();
+        assert_eq!(labels, ["5-hour", "7-day  (all models)", "7-day  (Fable)"]);
+        assert!(rows[0].window.is_none());
+        assert_eq!(rows[2].window.as_ref().unwrap().utilization, 4.0);
+        assert_eq!(rows[2].cap_of_weekly, Some(50.0));
+    }
+
+    #[test]
     fn parses_org_uuid_from_profile_response() {
         let json = r#"{
             "account": {"uuid": "184f5e94-95fb-4c02-b80f-89c5fe33c0ef", "email": "x@y.z"},
@@ -197,6 +224,104 @@ pub struct QuotaResponse {
     pub seven_day_opus: Option<QuotaWindow>,
     #[serde(default)]
     pub extra_usage: Option<ExtraUsage>,
+    /// Current shape of the plan limits, including per-model ("scoped") weekly limits.
+    #[serde(default)]
+    pub limits: Option<Vec<Limit>>,
+    #[serde(default)]
+    pub weekly_scoped_shares: Option<Vec<ScopedShare>>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct Limit {
+    /// "session", "weekly_all", "weekly_scoped", …
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub percent: Option<f64>,
+    #[serde(default)]
+    pub resets_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub scope: Option<LimitScope>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct LimitScope {
+    #[serde(default)]
+    pub model: Option<ScopeModel>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ScopeModel {
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+pub struct ScopedShare {
+    /// Index into `limits`.
+    pub limit_index: usize,
+    /// How much of the all-models weekly allowance this model may use.
+    #[serde(default)]
+    pub allowance_percent_of_weekly: Option<f64>,
+}
+
+/// One line of the live quota block.
+#[derive(Debug)]
+pub struct QuotaRow {
+    pub label: String,
+    pub window: Option<QuotaWindow>,
+    /// For model limits: the model's cap as a percentage of the weekly allowance.
+    pub cap_of_weekly: Option<f64>,
+}
+
+impl QuotaResponse {
+    /// The 5-hour and all-models weekly rows are always present; per-model rows appear only
+    /// for models the plan actually limits separately.
+    pub fn rows(&self) -> Vec<QuotaRow> {
+        let limits = self.limits.as_deref().unwrap_or_default();
+        let window = |l: &Limit| {
+            l.percent.map(|utilization| QuotaWindow { utilization, resets_at: l.resets_at })
+        };
+        let by_kind = |kind: &str| limits.iter().find(|l| l.kind == kind).and_then(window);
+        let row = |label: &str, window: Option<QuotaWindow>| QuotaRow {
+            label: label.to_string(),
+            window,
+            cap_of_weekly: None,
+        };
+
+        let mut rows = vec![
+            row("5-hour", self.five_hour.clone().or_else(|| by_kind("session"))),
+            row("7-day  (all models)", self.seven_day.clone().or_else(|| by_kind("weekly_all"))),
+        ];
+        for (index, limit) in limits.iter().enumerate() {
+            let Some(name) = limit
+                .scope
+                .as_ref()
+                .and_then(|s| s.model.as_ref())
+                .and_then(|m| m.display_name.as_deref())
+            else {
+                continue;
+            };
+            rows.push(QuotaRow {
+                label: format!("7-day  ({name})"),
+                window: window(limit),
+                cap_of_weekly: self
+                    .weekly_scoped_shares
+                    .iter()
+                    .flatten()
+                    .find(|s| s.limit_index == index)
+                    .and_then(|s| s.allowance_percent_of_weekly),
+            });
+        }
+        // Older response shape: dedicated top-level fields.
+        for (name, legacy) in [("Sonnet", &self.seven_day_sonnet), ("Opus", &self.seven_day_opus)] {
+            let label = format!("7-day  ({name})");
+            if legacy.is_some() && !rows.iter().any(|r| r.label == label) {
+                rows.push(row(&label, legacy.clone()));
+            }
+        }
+        rows
+    }
 }
 
 #[derive(Clone, Debug)]

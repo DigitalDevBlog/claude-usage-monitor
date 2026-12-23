@@ -416,12 +416,20 @@ fn draw_live_quota_block(f: &mut Frame, area: Rect, app: &App) {
         return;
     };
 
-    let mut lines: Vec<Line> = vec![
-        quota_line("5-hour", q.five_hour.as_ref()),
-        quota_line("7-day  (all models)", q.seven_day.as_ref()),
-        quota_line("7-day  (Sonnet)", q.seven_day_sonnet.as_ref()),
-        quota_line("7-day  (Opus)", q.seven_day_opus.as_ref()),
-    ];
+    let mut lines: Vec<Line> = q
+        .rows()
+        .iter()
+        .map(|r| {
+            let mut line = quota_line(&r.label, r.window.as_ref());
+            if let Some(cap) = r.cap_of_weekly {
+                line.spans.push(Span::styled(
+                    format!("  (cap: {cap:.0}% of weekly)"),
+                    Style::default().fg(Color::DarkGray),
+                ));
+            }
+            line
+        })
+        .collect();
 
     if let Some(p) = &app.prepaid {
         // Prepaid usage-credits balance (the model that replaced postpaid extra usage).
@@ -457,7 +465,7 @@ fn draw_live_quota_block(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-fn quota_line<'a>(label: &str, w: Option<&'a QuotaWindow>) -> Line<'a> {
+fn quota_line(label: &str, w: Option<&QuotaWindow>) -> Line<'static> {
     match w {
         None => Line::from(vec![
             Span::styled(format!("{label:<22}"), Style::default().fg(Color::DarkGray)),
