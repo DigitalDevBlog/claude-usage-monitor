@@ -110,9 +110,6 @@ pub struct Snapshot {
     /// Earliest message timestamp inside the active 5-hour window. Anthropic resets the
     /// window 5h after the first message, so reset = window_5h_start + 5h.
     pub window_5h_start: Option<DateTime<Utc>>,
-    /// Sonnet-only slice of the 5-hour window (Sonnet has its own dedicated quota on Pro/Max).
-    pub window_5h_sonnet: Aggregate,
-    pub window_5h_sonnet_start: Option<DateTime<Utc>>,
     pub window_week: Aggregate,
     /// Earliest message timestamp inside the active 7-day window.
     pub window_week_start: Option<DateTime<Utc>>,
@@ -122,7 +119,9 @@ pub struct Snapshot {
     pub current_session_start: Option<DateTime<Utc>>,
     /// Calendar-month-to-date aggregate, used for the subscription-value view.
     pub month_to_date: Aggregate,
-    /// Per-model breakdowns for the Costs tab (sorted by cost, descending).
+    /// Per-model breakdowns for the Costs and Limits tabs (sorted by cost, descending).
+    pub models_5h: Vec<(String, Aggregate)>,
+    pub models_session: Vec<(String, Aggregate)>,
     pub models_today: Vec<(String, Aggregate)>,
     pub models_week: Vec<(String, Aggregate)>,
     pub models_month: Vec<(String, Aggregate)>,
@@ -130,6 +129,13 @@ pub struct Snapshot {
     pub daily_by_model: Vec<(NaiveDate, Vec<(String, Aggregate)>)>,
     /// Models seen with no known price (their cost is counted as $0).
     pub unpriced_models: Vec<String>,
+}
+
+struct Session {
+    total: Aggregate,
+    models: HashMap<String, Aggregate>,
+    first: DateTime<Utc>,
+    last: DateTime<Utc>,
 }
 
 fn billable(u: &Usage) -> pricing::Billable {
@@ -177,19 +183,17 @@ pub fn collect(root: &Path) -> Result<Snapshot> {
     let mut month_to_date = Aggregate::default();
     let mut window_5h = Aggregate::default();
     let mut window_5h_start: Option<DateTime<Utc>> = None;
-    let mut window_5h_sonnet = Aggregate::default();
-    let mut window_5h_sonnet_start: Option<DateTime<Utc>> = None;
     let mut window_week = Aggregate::default();
     let mut window_week_start: Option<DateTime<Utc>> = None;
     let mut by_model: HashMap<String, Aggregate> = HashMap::new();
     let mut by_project: HashMap<String, Aggregate> = HashMap::new();
+    let mut models_5h: HashMap<String, Aggregate> = HashMap::new();
     let mut models_today: HashMap<String, Aggregate> = HashMap::new();
     let mut models_week: HashMap<String, Aggregate> = HashMap::new();
     let mut models_month: HashMap<String, Aggregate> = HashMap::new();
     let mut daily: HashMap<NaiveDate, HashMap<String, Aggregate>> = HashMap::new();
     let daily_cutoff = now.date_naive() - chrono::Duration::days(DAILY_DAYS - 1);
-    // Per-session: aggregate + first_ts + last_ts.
-    let mut by_session: HashMap<String, (Aggregate, DateTime<Utc>, DateTime<Utc>)> = HashMap::new();
+    let mut by_session: HashMap<String, Session> = HashMap::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
     let mut last_activity: Option<DateTime<Utc>> = None;
     let mut session_count = 0usize;
@@ -271,11 +275,7 @@ pub fn collect(root: &Path) -> Result<Snapshot> {
                 if ts >= five_h_ago {
                     window_5h.add(&model, &usage);
                     window_5h_start = Some(window_5h_start.map_or(ts, |prev| prev.min(ts)));
-                    if is_sonnet(&model) {
-                        window_5h_sonnet.add(&model, &usage);
-                        window_5h_sonnet_start =
-                            Some(window_5h_sonnet_start.map_or(ts, |prev| prev.min(ts)));
-                    }
+                    models_5h.entry(model.clone()).or_default().add(&model, &usage);
                 }
                 if ts >= week_ago {
                     window_week.add(&model, &usage);
@@ -287,24 +287,26 @@ pub fn collect(root: &Path) -> Result<Snapshot> {
                 if let Some(sid) = parsed.session_id.as_ref() {
                     let slot = by_session
                         .entry(sid.clone())
-                        .or_insert_with(|| (Aggregate::default(), ts, ts));
-                    slot.0.add(&model, &usage);
-                    if ts < slot.1 {
-                        slot.1 = ts;
-                    }
-                    if ts > slot.2 {
-                        slot.2 = ts;
-                    }
+                        .or_insert_with(|| Session {
+                            total: Aggregate::default(),
+                            models: HashMap::new(),
+                            first: ts,
+                            last: ts,
+                        });
+                    slot.total.add(&model, &usage);
+                    slot.models.entry(model.clone()).or_default().add(&model, &usage);
+                    slot.first = slot.first.min(ts);
+                    slot.last = slot.last.max(ts);
                 }
             }
         }
     }
 
-    let (current_session_id, current_session, current_session_start) = by_session
+    let (current_session_id, current_session, models_session, current_session_start) = by_session
         .into_iter()
-        .max_by_key(|(_, (_, _, last))| *last)
-        .map(|(id, (agg, first, _))| (Some(id), agg, Some(first)))
-        .unwrap_or((None, Aggregate::default(), None));
+        .max_by_key(|(_, s)| s.last)
+        .map(|(id, s)| (Some(id), s.total, sorted_by_cost(s.models), Some(s.first)))
+        .unwrap_or_default();
 
     let mut by_model: Vec<_> = by_model.into_iter().collect();
     by_model.sort_by(|a, b| b.1.cost.partial_cmp(&a.1.cost).unwrap_or(std::cmp::Ordering::Equal));
@@ -334,14 +336,14 @@ pub fn collect(root: &Path) -> Result<Snapshot> {
         computed_at: now,
         window_5h,
         window_5h_start,
-        window_5h_sonnet,
-        window_5h_sonnet_start,
         window_week,
         window_week_start,
         current_session,
         current_session_id,
         current_session_start,
         month_to_date,
+        models_5h: sorted_by_cost(models_5h),
+        models_session,
         models_today: sorted_by_cost(models_today),
         models_week: sorted_by_cost(models_week),
         models_month: sorted_by_cost(models_month),
@@ -361,9 +363,6 @@ fn sorted_by_cost(m: HashMap<String, Aggregate>) -> Vec<(String, Aggregate)> {
     v
 }
 
-fn is_sonnet(model: &str) -> bool {
-    model.to_ascii_lowercase().contains("sonnet")
-}
 
 fn first_of_month(now: DateTime<Utc>) -> DateTime<Utc> {
     use chrono::{Datelike, NaiveDate};

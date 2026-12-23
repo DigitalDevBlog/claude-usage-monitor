@@ -18,7 +18,7 @@ cargo build --release
 
 - **Overview** — all-time / today / last-hour aggregates, plus top models and projects
 - **Costs** — API-equivalent cost per model for today / rolling 7 days / month-to-date / all time, plus a per-day (last 14 UTC days) per-model matrix
-- **Limits** — live plan quota at the top, then API-equivalent subscription value (month-to-date), then local-derived rolling windows (5h all models / 5h Sonnet / current session / weekly)
+- **Limits** — live plan quota at the top, then API-equivalent subscription value (month-to-date), then local-derived rolling windows (5h / current session / weekly), with a per-model cost table across 5h, session, today, 7 days and month
 - **Config** — set your subscription plan (Pro / Max 5× / Max 20× / Team / Custom) and optional dollar limits for the rolling windows. Stored in `~/.config/claude-usage-monitor/config.json`. Env-var seeds (`CLAUDE_PLAN`, `CLAUDE_PLAN_COST_USD`, `CLAUDE_5H_LIMIT_USD`, `CLAUDE_WEEK_LIMIT_USD`) are honored on first run.
 
 ## Keys
