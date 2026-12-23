@@ -297,13 +297,25 @@ fn draw_limits(f: &mut Frame, area: Rect, app: &App) {
         return;
     };
 
+    // Models active in any of the windows below, in all-time cost order.
+    let active: Vec<&str> = snap
+        .by_model
+        .iter()
+        .map(|(m, _)| m.as_str())
+        .filter(|m| {
+            [&snap.models_5h, &snap.models_session, &snap.models_week, &snap.models_month]
+                .iter()
+                .any(|rows| rows.iter().any(|(n, _)| n == m))
+        })
+        .collect();
+
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(9),  // live plan quota (real subscription data)
-            Constraint::Length(7),  // subscription value (API-equivalent)
-            Constraint::Length(6),  // 5h all models (local-derived)
-            Constraint::Length(6),  // 5h sonnet (local-derived)
+            Constraint::Length(5),  // subscription value (API-equivalent)
+            Constraint::Length(active.len() as u16 + 4), // per model (borders, header, total)
+            Constraint::Length(6),  // 5h window (local-derived)
             Constraint::Length(6),  // current session (5h-anchored)
             Constraint::Min(0),     // weekly
         ])
@@ -311,21 +323,13 @@ fn draw_limits(f: &mut Frame, area: Rect, app: &App) {
 
     draw_live_quota_block(f, rows[0], app);
     draw_subscription_block(f, rows[1], snap, &app.config);
-    draw_window_block(
-        f,
-        rows[2],
-        "5-hour window — all models (local-derived)",
-        &snap.window_5h,
-        snap.window_5h_start,
-        ChronoDuration::hours(5),
-        app.config.limit_5h_usd,
-    );
+    draw_model_windows(f, rows[2], snap, &active);
     draw_window_block(
         f,
         rows[3],
-        "5-hour window — Sonnet only (local-derived)",
-        &snap.window_5h_sonnet,
-        snap.window_5h_sonnet_start,
+        "5-hour window (local-derived)",
+        &snap.window_5h,
+        snap.window_5h_start,
         ChronoDuration::hours(5),
         app.config.limit_5h_usd,
     );
@@ -338,6 +342,45 @@ fn draw_limits(f: &mut Frame, area: Rect, app: &App) {
         snap.window_week_start,
         ChronoDuration::days(7),
         app.config.limit_week_usd,
+    );
+}
+
+fn draw_model_windows(f: &mut Frame, area: Rect, snap: &Snapshot, active: &[&str]) {
+    let header = Row::new(vec!["model", "5 hours $", "session $", "today $", "7 days $", "month $"])
+        .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+    let mut body: Vec<Row> = active
+        .iter()
+        .map(|m| {
+            Row::new(vec![
+                Cell::from(truncate(m, 28)),
+                Cell::from(money(cost_of(&snap.models_5h, m))),
+                Cell::from(money(cost_of(&snap.models_session, m))),
+                Cell::from(money(cost_of(&snap.models_today, m))),
+                Cell::from(money(cost_of(&snap.models_week, m))),
+                Cell::from(money(cost_of(&snap.models_month, m))),
+            ])
+        })
+        .collect();
+    body.push(
+        Row::new(vec![
+            Cell::from("total"),
+            Cell::from(money(snap.window_5h.cost)),
+            Cell::from(money(snap.current_session.cost)),
+            Cell::from(money(snap.today.cost)),
+            Cell::from(money(snap.window_week.cost)),
+            Cell::from(money(snap.month_to_date.cost)),
+        ])
+        .style(Style::default().add_modifier(Modifier::BOLD)),
+    );
+    let mut widths = vec![Constraint::Min(20)];
+    widths.extend([Constraint::Length(11); 5]);
+    f.render_widget(
+        Table::new(body, widths).header(header).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("Per model (local-derived, API-equivalent)"),
+        ),
+        area,
     );
 }
 

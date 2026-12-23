@@ -1,11 +1,11 @@
 //! API-equivalent pricing, USD per 1M tokens.
 //!
-//! Source: <https://platform.claude.com/docs/en/about-claude/pricing> (checked 2026-12-19).
+//! Source: <https://platform.claude.com/docs/en/about-claude/pricing> (checked 2026-12-23).
 //!
 //! Rules encoded here:
 //! - 5-minute cache write = 1.25x input, 1-hour cache write = 2x input.
-//! - Cache read multiplier varies per model: 0.025x (Fable/Mythos 5.1+), 0.05x (Opus 5.5,
-//!   Sonnet 5.5), 0.1x (everything else).
+//! - Cache read multiplier varies per model: 0.025x (Fable/Mythos 5.1+), 0.05x (Opus and
+//!   Sonnet 5.5+), 0.1x (everything else).
 //! - Fast mode (`usage.speed == "fast"`) uses a higher input/output price (2x on Opus,
 //!   2x on Fable 5.2); cache multipliers apply on top of that price.
 //! - `inference_geo == "us"` multiplies every category by 1.1 (Claude 4.6+).
@@ -58,49 +58,54 @@ pub struct Billable {
     pub us_geo: bool,
 }
 
-/// Ordered most-specific first; first substring match wins.
-/// Matched against the lowercased model id (e.g. `claude-sonnet-5-5`).
-pub fn lookup(model: &str) -> Pricing {
+/// Reduces a model id to its bare name: drops any provider prefix, `[1m]`-style tags and
+/// the date/version suffix (`claude-haiku-4-5-20251001` -> `claude-haiku-4-5`).
+fn base_id(model: &str) -> String {
     let m = model.to_ascii_lowercase();
-    let has = |s: &str| m.contains(s);
+    let m = &m[m.find("claude-").unwrap_or(0)..];
+    let m = m.split(['[', '@', ':']).next().unwrap_or(m);
+    let mut parts: Vec<&str> = m.split('-').collect();
+    if let Some(i) = parts
+        .iter()
+        .position(|p| p.len() == 8 && p.bytes().all(|c| c.is_ascii_digit()))
+    {
+        parts.truncate(i);
+    }
+    parts.join("-")
+}
 
-    // Fable / Mythos
-    if has("fable-5-2") || has("mythos-5-2") {
-        Pricing::new(8.0, 40.0, 0.025).with_fast(16.0, 80.0)
-    } else if has("fable-5-1") || has("mythos-5-1") {
-        Pricing::new(10.0, 50.0, 0.025)
-    } else if has("fable") || has("mythos") {
-        Pricing::new(10.0, 50.0, 0.1)
-    // Opus
-    } else if has("opus-5-5") {
-        Pricing::new(4.0, 20.0, 0.05).with_fast(8.0, 40.0)
-    } else if has("opus-5") {
-        Pricing::new(5.0, 25.0, 0.1).with_fast(10.0, 50.0)
-    } else if has("opus-4-1") || has("opus-4-0") || m.ends_with("opus-4") || has("opus-4-2025") || has("claude-3-opus") {
-        Pricing::new(15.0, 75.0, 0.1)
-    } else if has("opus-4") {
-        // 4.5 / 4.6 / 4.7 / 4.8
-        Pricing::new(5.0, 25.0, 0.1)
-    // Sonnet
-    } else if has("sonnet-5") {
-        // 5 and 5.5 share base prices; 5.5 reads from cache at 0.05x.
-        Pricing::new(2.0, 10.0, if has("sonnet-5-5") { 0.05 } else { 0.1 })
-    } else if has("sonnet") {
-        // 3.x / 4 / 4.5 / 4.6
-        Pricing::new(3.0, 15.0, 0.1)
-    // Haiku
-    } else if has("haiku-5") {
-        let mut p = Pricing::new(0.10, 0.50, 0.1);
-        p.long_prompt = Some((0.50, 2.50));
-        p
-    } else if has("haiku-4") {
-        Pricing::new(1.0, 5.0, 0.1)
-    } else if has("haiku") {
-        // 3.5 Haiku
-        Pricing::new(0.80, 4.0, 0.1)
-    } else {
-        // Unknown (including `<synthetic>`): don't guess a price.
-        UNKNOWN
+/// Exact match on the bare model name, so that a newly released version is reported as
+/// unpriced instead of silently inheriting an older version's price.
+pub fn lookup(model: &str) -> Pricing {
+    match base_id(model).as_str() {
+        "claude-fable-5-2" | "claude-mythos-5-2" => {
+            Pricing::new(8.0, 40.0, 0.025).with_fast(16.0, 80.0)
+        }
+        "claude-fable-5-1" | "claude-mythos-5-1" => Pricing::new(10.0, 50.0, 0.025),
+        "claude-fable-5" | "claude-mythos-5" => Pricing::new(10.0, 50.0, 0.1),
+        "claude-opus-5-6" | "claude-opus-5-5" => {
+            Pricing::new(4.0, 20.0, 0.05).with_fast(8.0, 40.0)
+        }
+        "claude-opus-5" => Pricing::new(5.0, 25.0, 0.1).with_fast(10.0, 50.0),
+        "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6" | "claude-opus-4-5" => {
+            Pricing::new(5.0, 25.0, 0.1)
+        }
+        "claude-opus-4-1" | "claude-opus-4-0" | "claude-opus-4" | "claude-3-opus" => {
+            Pricing::new(15.0, 75.0, 0.1)
+        }
+        "claude-sonnet-5-6" | "claude-sonnet-5-5" => Pricing::new(2.0, 10.0, 0.05),
+        "claude-sonnet-5" => Pricing::new(2.0, 10.0, 0.1),
+        "claude-sonnet-4-6" | "claude-sonnet-4-5" | "claude-sonnet-4-0" | "claude-sonnet-4"
+        | "claude-3-7-sonnet" | "claude-3-5-sonnet" => Pricing::new(3.0, 15.0, 0.1),
+        "claude-haiku-5-5" => {
+            let mut p = Pricing::new(0.10, 0.50, 0.1);
+            p.long_prompt = Some((0.50, 2.50));
+            p
+        }
+        "claude-haiku-4-5" => Pricing::new(1.0, 5.0, 0.1),
+        "claude-3-5-haiku" => Pricing::new(0.80, 4.0, 0.1),
+        // Unknown: don't guess a price.
+        _ => UNKNOWN,
     }
 }
 
@@ -150,6 +155,11 @@ mod tests {
         assert_eq!(lookup("claude-haiku-5-5").input, 0.10);
         assert_eq!(lookup("claude-haiku-4-5-20251001").input, 1.0);
         assert_eq!(lookup("claude-sonnet-4-6").input, 3.0);
+        assert_eq!(lookup("claude-sonnet-5-6").cache_read_mult, 0.05);
+        assert_eq!(lookup("claude-opus-5-6").input, 4.0);
+        assert_eq!(lookup("claude-opus-5-5[1m]").input, 4.0);
+        assert_eq!(lookup("claude-sonnet-4-20250514").input, 3.0);
+        assert!(!lookup("claude-sonnet-5-9").known);
         assert!(!lookup("<synthetic>").known);
     }
 
